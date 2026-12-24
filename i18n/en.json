@@ -1,0 +1,35 @@
+{
+  "tooltip": "Desk",
+  "tooltipHeight": "Desk, %1 cm",
+  "title": "Desk",
+  "height": "%1 cm",
+  "sit": "Sit",
+  "stand": "Stand",
+  "setSit": "Set sit",
+  "setStand": "Set stand",
+  "saveHint": "Right-click to save the current height",
+  "down": "Down",
+  "up": "Up",
+  "stop": "Stop",
+  "scan": "Scan",
+  "scanning": "Scanning",
+  "pairHint": "Press the Bluetooth button on the front of the switch until the light blinks, then scan.",
+  "installBleak": "Install python-bleak, then scan again. The package is python-bleak.",
+  "notFound": "No desk answered. Press the Bluetooth button on the front of the switch until the light blinks, then scan again.",
+  "connectFailed": "The desk is too faint to connect. Press the Bluetooth button on the front of the switch until the light blinks, then try again.",
+  "noPreset": "Save this height first.",
+  "stalled": "The desk stopped before it reached the saved height.",
+  "busy": "The desk is already moving.",
+  "failed": "The desk did not respond.",
+  "notSet": "Not set",
+  "moving": "Moving",
+  "standUp": "Time to stand",
+  "sitting": {
+    "one": "Sitting for %1 minute",
+    "other": "Sitting for %1 minutes"
+  },
+  "standUpBody": {
+    "one": "You have been sitting for %1 minute.",
+    "other": "You have been sitting for %1 minutes."
+  }
+}

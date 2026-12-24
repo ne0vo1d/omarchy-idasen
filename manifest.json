@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.ne0vo1d.idasen",
+  "name": "Desk",
+  "version": "1.0.0",
+  "author": "ne0vo1d",
+  "license": "MIT",
+  "description": "Height, sit and stand for an IKEA IDÅSEN desk, from the bar.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Desk",
+    "description": "Read the height of an IKEA IDÅSEN desk and move it between saved sit and stand positions.",
+    "category": "Hardware",
+    "aliases": ["desk", "idasen", "idåsen", "standing desk", "ikea"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "address": "",
+      "sitReminderMinutes": 50
+    },
+    "schema": [
+      {
+        "key": "address",
+        "type": "string",
+        "label": "Desk Bluetooth address",
+        "defaultValue": "",
+        "description": "Optional MAC address. Leave empty to scan from the desk card."
+      },
+      {
+        "key": "sitReminderMinutes",
+        "type": "integer",
+        "label": "Sit reminder (minutes)",
+        "min": 0,
+        "max": 180,
+        "step": 5,
+        "defaultValue": 50,
+        "description": "Notify after this many minutes at the saved sit height. 0 turns the reminder off."
+      }
+    ]
+  }
+}

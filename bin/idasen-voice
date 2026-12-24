@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Move an IKEA IDÅSEN desk from a short spoken command.
+
+Hold-to-talk records the microphone, then asks Superwhisper to transcribe that
+file. The transcript is never pasted into the focused window. A match runs
+idasen-ctl. Anything else is only shown in a notification.
+
+AltGr stays on Superwhisper. When the whole dictation is a desk command, the
+typed words are removed and the desk moves. Any other sentence stays typed.
+
+Say "set desk to stand" or "set desk to sit". "stand", "sit", "stop", "up",
+and "down" work too.
+"""
+
+import json
+import os
+import signal
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PLUGIN_ID = "io.github.ne0vo1d.idasen"
+DICTATING = {
+    "recording",
+    "warming",
+    "stopping",
+    "transcribing",
+    "vocabulary",
+    "cleaning",
+    "delivering",
+}
+VERBS = {"set", "move", "put", "go", "make", "raise", "lower"}
+LEAD = {"the", "my", "a", "desk", "to", "at", "into"}
+TRAIL = {"position", "height", "mode", "please", "desk", "now"}
+PHRASES = {
+    "stand": "stand",
+    "standing": "stand",
+    "stand up": "stand",
+    "sit": "sit",
+    "sitting": "sit",
+    "sit down": "sit",
+    "seat": "sit",
+    "stop": "stop",
+    "halt": "stop",
+    "up": "up",
+    "raise": "up",
+    "down": "down",
+    "lower": "down",
+}
+ERRORS = {
+    "bleak-missing": "Install python-bleak to move the desk.",
+    "no-address": "Scan the desk from the bar first.",
+    "no-preset": "Save that height from the desk card first.",
+    "not-found": "The desk did not answer. Press the Bluetooth button on the front of the switch.",
+    "connect-failed": "Could not connect to the desk.",
+    "busy": "The desk is already moving.",
+    "stalled": "The desk stopped short of the saved height.",
+    "bad-address": "The saved desk address is not valid.",
+    "out-of-range": "That height is outside 62 to 127 cm.",
+    "failed": "The desk did not respond.",
+}
+DONE = {
+    "stand": "Standing",
+    "sit": "Sitting",
+    "stop": "Stopped",
+    "up": "Nudged up",
+    "down": "Nudged down",
+}
+STARTING = {
+    "stand": "Moving to stand",
+    "sit": "Moving to sit",
+    "up": "Nudging up",
+    "down": "Nudging down",
+}
+
+
+def runtime_dir():
+    root = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    path = Path(root) / PLUGIN_ID
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    return path
+
+
+def session_path():
+    return runtime_dir() / "voice.json"
+
+
+def move_path():
+    return runtime_dir() / "move.json"
+
+
+def ctl_path():
+    return Path(__file__).resolve().parent / "idasen-ctl"
+
+
+def sanitize_heard(text):
+    """Drop markup and control characters before a notification shows them."""
+    kept = []
+    for char in str(text or "")[:160]:
+        if char in "<>&" or ord(char) < 32:
+            continue
+        kept.append(char)
+    return " ".join("".join(kept).split())
+
+
+def interpret(text):
+    """Return stand, sit, stop, up, down, or None when it is not a desk command."""
+    cleaned = []
+    for char in str(text or "").lower():
+        if char.isascii() and char.isalnum():
+            cleaned.append(char)
+        elif char.isspace() or char in "-'":
+            cleaned.append(" ")
+    words = [word for word in "".join(cleaned).split() if word not in {"please", "hey", "ok", "okay"}]
+    if not words or len(words) > 8:
+        return None
+    verb = words.pop(0) if words[0] in VERBS else None
+    while words and words[0] in LEAD:
+        words.pop(0)
+    while words and words[-1] in TRAIL:
+        words.pop()
+    if not words:
+        if verb == "raise":
+            return "up"
+        if verb == "lower":
+            return "down"
+        return None
+    return PHRASES.get(" ".join(words))
+
+
+def notify(body):
+    text = sanitize_heard(body) or "Desk"
+    if not shutil.which("omarchy-notification-send"):
+        print(text, file=sys.stderr)
+        return
+    subprocess.run(
+        [
+            "omarchy-notification-send",
+            "-u",
+            "low",
+            "-t",
+            "4000",
+            "-r",
+            PLUGIN_ID,
+            "-g",
+            "\U000f1239",
+            "Desk",
+            text,
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def cue(name):
+    sound = Path("/opt/superwhisper/assets/sounds") / name
+    if not sound.is_file() or not shutil.which("paplay"):
+        return
+    subprocess.Popen(
+        ["paplay", "--client-name=Desk", str(sound)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_json(path, payload):
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or pid < 2:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def cmdline_has(pid, needle):
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return needle.encode() in raw.replace(b"\x00", b" ")
+
+
+def superwhisper_status():
+    if not shutil.which("superwhisper"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["superwhisper", "status"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def transcribe_argv(wav):
+    return ["superwhisper", "transcribe", str(wav)]
+
+
+def wait_transcript(session_id, timeout=30):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        status = superwhisper_status()
+        if status:
+            phase = status.get("phase") or ""
+            current = status.get("last") if isinstance(status.get("last"), dict) else {}
+            if current.get("session_id") == session_id and phase not in DICTATING:
+                return current
+            last = current
+        time.sleep(0.2)
+    return last if isinstance(last, dict) and last.get("session_id") == session_id else None
+
+
+def pasted_desk_command(payload):
+    """A finished dictation that should move the desk.
+
+    Returns the action and the typed text to remove. Other sentences stay
+    where Superwhisper put them, and a command that was not typed is not erased.
+    """
+    if not isinstance(payload, dict):
+        return None, ""
+    text = payload.get("text") or payload.get("raw") or ""
+    action = interpret(text)
+    if action is None:
+        return None, ""
+    inserted = payload.get("inserted_text") or ""
+    delivery = str(payload.get("delivery") or "")
+    if not delivery.startswith("paste") or not inserted or len(inserted) > 80:
+        return action, ""
+    return action, inserted
+
+
+def erase_pasted(text):
+    """Remove the words Superwhisper just typed."""
+    if not text or not shutil.which("wtype"):
+        return
+    keys = []
+    for _ in text:
+        keys.extend(["-k", "BackSpace"])
+    subprocess.run(
+        ["wtype", *keys],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def after_dictation():
+    """Finish an AltGr dictation, and move the desk when that was the command."""
+    if not shutil.which("superwhisper"):
+        notify("Superwhisper is not installed.")
+        return 0
+    _phase, previous = latest_dictation()
+    previous_id = previous.get("session_id") if previous else None
+    try:
+        subprocess.run(
+            ["superwhisper", "stop"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        notify("Voice did not transcribe.")
+        return 0
+    heard = wait_new_dictation(previous_id)
+    if not heard:
+        return 0
+    action, erase = pasted_desk_command(heard)
+    if action is None:
+        return 0
+    if erase:
+        time.sleep(0.1)
+        erase_pasted(erase)
+    return run_action(action)
+
+
+def latest_dictation():
+    status = superwhisper_status()
+    if not status:
+        return "", None
+    last = status.get("last") if isinstance(status.get("last"), dict) else None
+    return status.get("phase") or "", last
+
+
+def wait_new_dictation(previous_id, timeout=25):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        phase, last = latest_dictation()
+        if (
+            last
+            and last.get("session_id") != previous_id
+            and phase not in DICTATING
+            and (last.get("text") or last.get("raw") or last.get("warning"))
+        ):
+            return last
+        time.sleep(0.2)
+    return None
+
+
+def command_for(action):
+    ctl = str(ctl_path())
+    if action == "stand":
+        return [ctl, "move", "stand"]
+    if action == "sit":
+        return [ctl, "move", "sit"]
+    if action == "up":
+        return [ctl, "nudge", "up"]
+    if action == "down":
+        return [ctl, "nudge", "down"]
+    return None
+
+
+def result_message(action, body):
+    if not isinstance(body, dict):
+        return "The desk did not respond."
+    if body.get("ok") and not body.get("busy"):
+        return DONE.get(action, "Done")
+    return ERRORS.get(body.get("error") or "", "The desk did not respond.")
+
+
+def remember_move(pid, action):
+    write_json(move_path(), {"pid": pid, "action": action})
+
+
+def clear_move(pid):
+    path = move_path()
+    current = read_json(path)
+    if not current or current.get("pid") in (None, pid):
+        path.unlink(missing_ok=True)
+
+
+def run_action(action):
+    if action == "stop":
+        return halt_move()
+    argv = command_for(action)
+    if argv is None:
+        notify("Didn't catch a desk command.")
+        return 0
+    if not Path(argv[0]).is_file():
+        notify("Desk control is not installed.")
+        return 0
+    notify(STARTING.get(action, "Moving"))
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        notify("The desk did not respond.")
+        return 0
+    remember_move(proc.pid, action)
+    try:
+        stdout, _err = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.send_signal(signal.SIGTERM)
+        stdout, _err = proc.communicate(timeout=5)
+    finally:
+        clear_move(proc.pid)
+    try:
+        body = json.loads(stdout.decode("utf-8", "replace"))
+    except ValueError:
+        body = None
+    notify(result_message(action, body))
+    return 0
+
+
+def halt_move():
+    current = read_json(move_path())
+    pid = current.get("pid") if current else None
+    if pid_alive(pid) and cmdline_has(pid, "idasen-ctl"):
+        os.kill(pid, signal.SIGTERM)
+        notify("Stopping")
+        return 0
+    notify("The desk is not moving.")
+    return 0
+
+
+def start_listening():
+    if not shutil.which("pw-record"):
+        notify("pw-record is missing, so the desk cannot hear you.")
+        return 0
+    if not shutil.which("superwhisper"):
+        notify("Superwhisper is not installed.")
+        return 0
+    path = session_path()
+    existing = read_json(path)
+    if existing and existing.get("phase") == "recording" and pid_alive(existing.get("pid")):
+        if cmdline_has(existing.get("pid"), "pw-record"):
+            return 0
+    wav = runtime_dir() / "command.wav"
+    wav.unlink(missing_ok=True)
+    write_json(path, {"phase": "arming", "pid": None, "wav": str(wav), "at": time.time()})
+    status = superwhisper_status()
+    if not path.is_file():
+        return 0
+    if status and (status.get("phase") or "") in DICTATING:
+        path.unlink(missing_ok=True)
+        notify("Finish dictation first, then hold the desk key.")
+        return 0
+    err_path = runtime_dir() / "pw-record.err"
+    err_handle = err_path.open("w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            [
+                "pw-record",
+                "--rate",
+                "16000",
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+                "--channel-map",
+                "mono",
+                str(wav),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=err_handle,
+            start_new_session=True,
+        )
+    except OSError:
+        err_handle.close()
+        path.unlink(missing_ok=True)
+        notify("The microphone did not open.")
+        return 0
+    write_json(path, {"phase": "recording", "pid": proc.pid, "wav": str(wav), "at": time.time()})
+    time.sleep(0.25)
+    err_handle.close()
+    if not path.is_file():
+        if pid_alive(proc.pid):
+            os.kill(proc.pid, signal.SIGTERM)
+        return 0
+    if proc.poll() is not None:
+        path.unlink(missing_ok=True)
+        notify("The microphone did not open.")
+        return 0
+    cue("Start.wav")
+    notify("Listening. Say set desk to stand, or set desk to sit.")
+    return 0
+
+
+def stop_recorder(pid):
+    if not pid_alive(pid) or not cmdline_has(pid, "pw-record"):
+        return
+    os.kill(pid, signal.SIGINT)
+    for _ in range(25):
+        if not pid_alive(pid):
+            return
+        time.sleep(0.04)
+    if pid_alive(pid):
+        os.kill(pid, signal.SIGTERM)
+
+
+def stop_listening():
+    path = session_path()
+    deadline = time.monotonic() + 2
+    data = read_json(path) if path.is_file() else None
+    while data is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+        data = read_json(path) if path.is_file() else None
+    if not data:
+        return 0
+    waited = time.monotonic()
+    while data.get("phase") == "arming" and not data.get("pid") and time.monotonic() - waited < 2:
+        time.sleep(0.05)
+        data = read_json(path) or data
+        if not path.is_file():
+            return 0
+    path.unlink(missing_ok=True)
+    if not data.get("pid"):
+        return 0
+    wav = Path(data.get("wav") or "")
+    stop_recorder(data.get("pid"))
+    cue("Stop.wav")
+    if not wav.is_file() or wav.stat().st_size < 2000:
+        wav.unlink(missing_ok=True)
+        notify("Hold the key a little longer, then say stand or sit.")
+        return 0
+    try:
+        proc = subprocess.run(
+            transcribe_argv(wav),
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        wav.unlink(missing_ok=True)
+        notify("Voice did not transcribe.")
+        return 0
+    try:
+        started = json.loads(proc.stdout)
+    except ValueError:
+        started = {}
+    session_id = started.get("session_id") if isinstance(started, dict) else None
+    if not isinstance(session_id, int):
+        wav.unlink(missing_ok=True)
+        notify("Voice did not transcribe.")
+        return 0
+    heard = wait_transcript(session_id)
+    wav.unlink(missing_ok=True)
+    if not heard:
+        notify("Voice did not transcribe.")
+        return 0
+    text = heard.get("text") or heard.get("raw") or ""
+    if heard.get("warning") and not str(text).strip():
+        notify("Didn't catch that.")
+        return 0
+    action = interpret(text)
+    if action is None:
+        shown = sanitize_heard(text)
+        notify(f"Didn't catch a desk command. Heard {shown}." if shown else "Didn't catch a desk command.")
+        return 0
+    return run_action(action)
+
+
+def main(argv=None):
+    command = (argv if argv is not None else sys.argv[1:])[:1]
+    command = command[0] if command else ""
+    if command == "start":
+        return start_listening()
+    if command == "stop":
+        return stop_listening()
+    if command == "after-dictation":
+        return after_dictation()
+    if command in {"stand", "sit", "up", "down", "halt"}:
+        return run_action("stop" if command == "halt" else command)
+    print(
+        "Usage: idasen-voice <start|stop|after-dictation|stand|sit|up|down|halt>",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

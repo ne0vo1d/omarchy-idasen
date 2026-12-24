@@ -1,0 +1,874 @@
+#!/usr/bin/env python3
+"""Talk to an IKEA IDÅSEN desk over Bluetooth LE.
+
+The desk is a Linak controller. Height is an offset above 62 cm, and a move is
+a stream of reference-input writes until the top arrives or stalls. Nothing
+here is sent anywhere but the desk.
+"""
+
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ADV_UUID = "99fa0001-338a-1024-8a49-009c0215f78a"
+UUID_HEIGHT = "99fa0021-338a-1024-8a49-009c0215f78a"
+UUID_COMMAND = "99fa0002-338a-1024-8a49-009c0215f78a"
+UUID_REFERENCE = "99fa0031-338a-1024-8a49-009c0215f78a"
+UUID_DPG = "99fa0011-338a-1024-8a49-009c0215f78a"
+
+CMD_UP = bytes.fromhex("4700")
+CMD_DOWN = bytes.fromhex("4600")
+CMD_STOP = bytes.fromhex("ff00")
+CMD_WAKE = bytes.fromhex("fe00")
+CMD_REFERENCE_STOP = bytes.fromhex("0180")
+
+MIN_M = 0.62
+MAX_M = 1.27
+MIN_CM = 62
+MAX_CM = 127
+ARRIVE_M = 0.007
+MOVE_LIMIT_S = 25.0
+
+MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+PLUGIN_ID = "io.github.ne0vo1d.idasen"
+
+
+def sanitize_name(value):
+    """Drop markup and control characters from a name the desk advertised."""
+    kept = []
+    for char in str(value or "")[:40]:
+        if char in "<>&" or ord(char) < 32:
+            continue
+        kept.append(char)
+    name = "".join(kept).strip()
+    return name or "Desk"
+
+
+def decode_height(raw):
+    """Return (meters, speed) from the desk's height characteristic."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 2:
+        raise ValueError("short height reading")
+    offset = struct.unpack_from("<H", raw)[0]
+    speed_raw = struct.unpack_from("<h", raw, 2)[0] if len(raw) >= 4 else 0
+    return (offset / 10000) + MIN_M, speed_raw / 10000
+
+
+def encode_target(meters):
+    """Bytes for a reference-input write, or ValueError outside 62–127 cm."""
+    if meters < MIN_M - 0.001 or meters > MAX_M + 0.001:
+        raise ValueError("height out of range")
+    clamped = min(MAX_M, max(MIN_M, meters))
+    offset = int(round((clamped - MIN_M) * 10000))
+    return struct.pack("<H", offset)
+
+
+def cm_to_meters(cm):
+    if isinstance(cm, bool) or not isinstance(cm, (int, float)):
+        raise ValueError("height must be a number of centimeters")
+    if cm < MIN_CM or cm > MAX_CM:
+        raise ValueError("height out of range")
+    return float(cm) / 100
+
+
+def meters_to_cm(meters):
+    return round(float(meters) * 1000) / 10
+
+
+def valid_mac(value):
+    return isinstance(value, str) and MAC_RE.match(value) is not None
+
+
+def state_path():
+    root = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(root) / PLUGIN_ID / "desk.json"
+
+
+def empty_state():
+    return {
+        "version": 1,
+        "address": "",
+        "name": "",
+        "sitCm": None,
+        "standCm": None,
+        "heightCm": None,
+    }
+
+
+def load_state():
+    path = state_path()
+    if not path.is_file():
+        return empty_state()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty_state()
+    if not isinstance(data, dict):
+        return empty_state()
+    state = empty_state()
+    address = data.get("address") or ""
+    state["address"] = address.upper() if valid_mac(address) else ""
+    state["name"] = sanitize_name(data.get("name") or "")
+    if state["name"] == "Desk" and not data.get("name"):
+        state["name"] = ""
+    for key in ("sitCm", "standCm", "heightCm"):
+        value = data.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if MIN_CM <= float(value) <= MAX_CM:
+                state[key] = round(float(value) * 10) / 10
+    return state
+
+
+def save_state(state):
+    path = state_path()
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    blob = {
+        "version": 1,
+        "address": state.get("address") or "",
+        "name": sanitize_name(state.get("name") or "") if state.get("name") else "",
+        "sitCm": state.get("sitCm"),
+        "standCm": state.get("standCm"),
+        "heightCm": state.get("heightCm"),
+    }
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(blob, indent=2) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def payload_from(state, **extra):
+    body = {
+        "ok": True,
+        "error": "",
+        "busy": False,
+        "address": state.get("address") or "",
+        "name": state.get("name") or "",
+        "heightCm": state.get("heightCm"),
+        "sitCm": state.get("sitCm"),
+        "standCm": state.get("standCm"),
+        "desks": [],
+    }
+    body.update(extra)
+    return body
+
+
+def emit(body, code=0):
+    sys.stdout.write(json.dumps(body, ensure_ascii=False) + "\n")
+    return code
+
+
+class DeskLock:
+    def __init__(self):
+        self._handle = None
+
+    def acquire(self):
+        path = state_path().with_suffix(".lock")
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        handle = open(path, "a", encoding="utf-8")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return False
+        self._handle = handle
+        return True
+
+    def release(self):
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+
+def import_bleak():
+    try:
+        from bleak import BleakClient, BleakScanner
+    except ImportError:
+        return None, None
+    return BleakClient, BleakScanner
+
+
+async def wake(client):
+    """Wake a sleeping Linak controller. Missing characteristics are ignored."""
+    primer = bytes.fromhex("7f8680") + bytes(range(1, 18))
+    for chunk in (bytes.fromhex("7f8600"), primer):
+        try:
+            await client.write_gatt_char(UUID_DPG, chunk, response=False)
+        except Exception:
+            break
+    await client.write_gatt_char(UUID_COMMAND, CMD_WAKE, response=False)
+
+
+async def halt(client):
+    await client.write_gatt_char(UUID_COMMAND, CMD_STOP, response=False)
+    try:
+        await client.write_gatt_char(UUID_REFERENCE, CMD_REFERENCE_STOP, response=False)
+    except Exception:
+        pass
+
+
+class HeightFeed:
+    """Latest height packet. A direct read of this characteristic never returns."""
+
+    def __init__(self):
+        self.raw = None
+        self.event = asyncio.Event()
+
+    def on_notify(self, _handle, data):
+        self.raw = bytes(data)
+        self.event.set()
+
+
+async def attach_height(client):
+    feed = HeightFeed()
+    await client.start_notify(UUID_HEIGHT, feed.on_notify)
+    client._height_feed = feed
+    return feed
+
+
+async def read_sample(client):
+    """Height and speed.
+
+    The desk does not send a notification while it is still, so a waiting
+    subscriber times out and a move never starts. Read the value directly.
+    """
+    try:
+        raw = await asyncio.wait_for(client.read_gatt_char(UUID_HEIGHT), timeout=3)
+        return decode_height(bytes(raw))
+    except Exception:
+        pass
+    feed = getattr(client, "_height_feed", None)
+    if feed is None:
+        feed = await attach_height(client)
+    if feed.raw is None:
+        await asyncio.wait_for(feed.event.wait(), timeout=3)
+    return decode_height(feed.raw)
+
+
+async def read_meters(client):
+    meters, _speed = await read_sample(client)
+    return meters
+
+
+async def move_to(client, target_m, stop_flag):
+    await wake(client)
+    try:
+        await client.write_gatt_char(UUID_COMMAND, CMD_STOP, response=False)
+    except Exception:
+        pass
+    target_bytes = encode_target(target_m)
+    zeros = 0
+    deadline = time.monotonic() + MOVE_LIMIT_S
+    height, _speed = await read_sample(client)
+    while time.monotonic() < deadline and not stop_flag.is_set():
+        if abs(height - target_m) <= ARRIVE_M:
+            break
+        await client.write_gatt_char(UUID_REFERENCE, target_bytes, response=False)
+        await asyncio.sleep(0.1)
+        height, speed = await read_sample(client)
+        if abs(speed) < 0.0005:
+            zeros += 1
+            if zeros >= 4 and abs(height - target_m) > ARRIVE_M:
+                break
+        else:
+            zeros = 0
+    await halt(client)
+    stalled = abs(height - target_m) > ARRIVE_M
+    return height, stalled
+
+
+async def nudge(client, direction, stop_flag):
+    await wake(client)
+    command = CMD_UP if direction == "up" else CMD_DOWN
+    await client.write_gatt_char(UUID_COMMAND, command, response=False)
+    waited = 0.0
+    while waited < 0.7 and not stop_flag.is_set():
+        await asyncio.sleep(0.1)
+        waited += 0.1
+    await halt(client)
+    return await read_meters(client)
+
+
+async def scan_desks(scanner):
+    found = await scanner.discover(timeout=6.0, return_adv=True)
+    if isinstance(found, dict):
+        pairs = list(found.values())
+    else:
+        pairs = [(device, None) for device in found]
+    desks = []
+    for device, adv in pairs:
+        uuids = []
+        if adv is not None:
+            uuids = [str(item).lower() for item in (adv.service_uuids or [])]
+        advertised = ""
+        if adv is not None and getattr(adv, "local_name", None):
+            advertised = adv.local_name
+        elif getattr(device, "name", None):
+            advertised = device.name
+        address = str(getattr(device, "address", "") or "")
+        if not valid_mac(address):
+            continue
+        named_desk = advertised.lower().startswith("desk ") or advertised.lower() == "desk"
+        if ADV_UUID not in uuids and not named_desk:
+            continue
+        desks.append({"address": address.upper(), "name": sanitize_name(advertised)})
+        if len(desks) >= 8:
+            break
+    return desks
+
+
+def restore_user_agent():
+    """Give the session agent its default role back.
+
+    Pairing has to borrow that role, because the session agent cannot confirm
+    a desk. It is restarted so it asks to be default again.
+    """
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "try-restart", "bt-agent.service"],
+            check=False,
+            timeout=8,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+async def bluez_paths(address):
+    """Return the desk path, whether it is bonded, and the adapter path."""
+    from dbus_fast import BusType, Variant
+    from dbus_fast.aio import MessageBus
+
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        root = await bus.introspect("org.bluez", "/")
+        obj = bus.get_proxy_object("org.bluez", "/", root)
+        objects = await obj.get_interface("org.freedesktop.DBus.ObjectManager").call_get_managed_objects()
+    finally:
+        bus.disconnect()
+    adapter = "/org/bluez/hci0"
+    wanted = "dev_" + address.upper().replace(":", "_")
+    found = None
+    paired = False
+    for path, ifaces in objects.items():
+        text = str(path)
+        if "org.bluez.Adapter1" in ifaces:
+            adapter = text
+        if text.endswith(wanted) and "org.bluez.Device1" in ifaces:
+            found = text
+            raw = ifaces["org.bluez.Device1"].get("Paired")
+            paired = bool(raw.value if isinstance(raw, Variant) else raw)
+    return found, paired, adapter
+
+
+async def stop_discovery(adapter):
+    from dbus_fast import BusType, Variant
+    from dbus_fast.aio import MessageBus
+
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        intro = await bus.introspect("org.bluez", adapter)
+        proxy = bus.get_proxy_object("org.bluez", adapter, intro)
+        value = await proxy.get_interface("org.freedesktop.DBus.Properties").call_get(
+            "org.bluez.Adapter1", "Discovering"
+        )
+        discovering = value.value if isinstance(value, Variant) else value
+        if not discovering:
+            return
+        try:
+            await proxy.get_interface("org.bluez.Adapter1").call_stop_discovery()
+        except Exception:
+            pass
+    finally:
+        bus.disconnect()
+    await asyncio.sleep(0.2)
+
+
+async def cancel_pending_connect(path):
+    """Drop a half-open link. An unanswered pair leaves the radio busy."""
+    from dbus_fast import BusType
+    from dbus_fast.aio import MessageBus
+
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        intro = await bus.introspect("org.bluez", path)
+        proxy = bus.get_proxy_object("org.bluez", path, intro)
+        try:
+            await proxy.get_interface("org.bluez.Device1").call_disconnect()
+        except Exception:
+            pass
+    finally:
+        bus.disconnect()
+
+
+async def accept_desk_pairing():
+    """Accept the number on the desk display.
+
+    The controller asks the computer to confirm a passkey. The session agent
+    cannot say yes, so BlueZ drops the link and the pairing light stays on.
+    """
+    from dbus_fast import BusType
+    from dbus_fast.aio import MessageBus
+    from dbus_fast.service import ServiceInterface, method
+
+    class DeskAgent(ServiceInterface):
+        def __init__(self):
+            super().__init__("org.bluez.Agent1")
+
+        @method()
+        def Release(self):
+            return None
+
+        @method()
+        def Cancel(self):
+            return None
+
+        @method()
+        def RequestPinCode(self, device: "o") -> "s":
+            return "0000"
+
+        @method()
+        def DisplayPinCode(self, device: "o", pincode: "s"):
+            return None
+
+        @method()
+        def RequestPasskey(self, device: "o") -> "u":
+            return 0
+
+        @method()
+        def DisplayPasskey(self, device: "o", passkey: "u", entered: "q"):
+            return None
+
+        @method()
+        def RequestConfirmation(self, device: "o", passkey: "u"):
+            print("passkey-confirmed", passkey, file=sys.stderr)
+            return None
+
+        @method()
+        def RequestAuthorization(self, device: "o"):
+            print("pairing-accepted", file=sys.stderr)
+            return None
+
+        @method()
+        def AuthorizeService(self, device: "o", uuid: "s"):
+            return None
+
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    path = "/io/github/ne0vo1d/idasen"
+    bus.export(path, DeskAgent())
+    introspection = await bus.introspect("org.bluez", "/org/bluez")
+    proxy = bus.get_proxy_object("org.bluez", "/org/bluez", introspection)
+    manager = proxy.get_interface("org.bluez.AgentManager1")
+    try:
+        await manager.call_register_agent(path, "DisplayYesNo")
+    except Exception as exc:
+        if "AlreadyExists" not in str(exc):
+            raise
+    await manager.call_request_default_agent(path)
+    return bus, manager, path
+
+
+async def release_desk_pairing(registration):
+    if registration is None:
+        return
+    bus, manager, path = registration
+    try:
+        await manager.call_unregister_agent(path)
+    except Exception:
+        pass
+    try:
+        bus.disconnect()
+    except Exception:
+        pass
+
+
+def arm_kill(seconds):
+    """End the process if a Bluetooth call never returns. The lock dies with it."""
+    timer = threading.Timer(seconds, lambda: os.kill(os.getpid(), signal.SIGKILL))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+async def find_advertising(address):
+    """Scan, then stop. Pairing while a scan is still running is canceled.
+
+    A desk near -90 can be heard and still refuse a connection. Keep the
+    strongest packet, and let the caller skip a page that would only time out.
+    """
+    _client, BleakScanner = import_bleak()
+    if BleakScanner is None:
+        raise RuntimeError("bleak-missing")
+    wanted = address.upper()
+    device = None
+    best = -200
+    async with BleakScanner() as scanner:
+        try:
+            async with asyncio.timeout(8):
+                async for found, adv in scanner.advertisement_data():
+                    if str(getattr(found, "address", "")).upper() != wanted:
+                        continue
+                    rssi = adv.rssi if isinstance(adv.rssi, int) else -200
+                    if rssi >= best:
+                        device = found
+                        best = rssi
+                    if rssi >= -80:
+                        break
+        except TimeoutError:
+            pass
+    # Discovery has to be fully stopped, and the advertisement has to stay fresh.
+    await asyncio.sleep(0.15)
+    return device, best
+
+
+def connect_is_retryable(exc):
+    text = f"{type(exc).__name__} {exc}"
+    return (
+        "br-connection-canceled" in text
+        or "In Progress" in text
+        or "InProgress" in text
+        or "Page Timeout" in text
+    )
+
+
+async def connect_and_listen(device, pair):
+    """Bond if needed, then subscribe before the desk drops the link."""
+    BleakClient, _scanner = import_bleak()
+    if BleakClient is None:
+        raise RuntimeError("bleak-missing")
+    last = None
+    use_pair = pair
+    for attempt in (1, 2):
+        client = BleakClient(device, timeout=18.0, pair=use_pair)
+        try:
+            await client.connect()
+            return client
+        except Exception as exc:
+            last = exc
+            print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            try:
+                if client.is_connected:
+                    await asyncio.wait_for(client.disconnect(), timeout=3)
+            except Exception:
+                pass
+            text = str(exc)
+            if "Already Exists" in text or "AlreadyExists" in text:
+                use_pair = False
+                continue
+            if attempt == 1 and connect_is_retryable(exc) and "Page Timeout" not in text:
+                await asyncio.sleep(0.2)
+                continue
+            break
+    if last is not None and "NotFound" in type(last).__name__:
+        raise RuntimeError("not-found") from last
+    raise RuntimeError("connect-failed") from last
+
+
+async def run_connected(address, action, halt_on_exit=False, action_timeout=8.0):
+    """Connect to the remembered desk and run one action on that link.
+
+    An unpaired desk shows a passkey and waits for this computer to agree.
+    Connecting during a scan cancels that attempt, and a plain connect never
+    asks, so the pairing light stays on. Bond only after discovery has stopped.
+    """
+    BleakClient, _scanner = import_bleak()
+    if BleakClient is None:
+        raise RuntimeError("bleak-missing")
+    from bleak.backends.device import BLEDevice
+
+    wanted = address.upper()
+    client = None
+    registration = None
+    borrowed_agent = False
+    try:
+        path, paired, adapter = await bluez_paths(wanted)
+        await stop_discovery(adapter)
+        last = None
+        for attempt in (1, 2):
+            found, rssi = await find_advertising(wanted)
+            if found is not None and rssi < -80:
+                # Heard, but too faint to finish a connection. Do not page it.
+                print(f"weak-signal {rssi}", file=sys.stderr)
+                raise RuntimeError("connect-failed")
+            if found is not None:
+                device = found
+                path = found.details.get("path") or path
+            elif path:
+                device = BLEDevice(wanted, "Desk", {"path": path})
+            else:
+                raise RuntimeError("not-found")
+            if not paired and not borrowed_agent:
+                # Become the agent that can say yes before the connection starts.
+                # Restarting the session agent here drops that answer.
+                try:
+                    registration = await accept_desk_pairing()
+                    borrowed_agent = True
+                except Exception as exc:
+                    print(f"agent: {type(exc).__name__}: {exc}", file=sys.stderr)
+            try:
+                client = await connect_and_listen(device, pair=not paired)
+                last = None
+                break
+            except RuntimeError as exc:
+                last = exc
+                client = None
+                if attempt == 1 and exc.__cause__ is not None and connect_is_retryable(exc.__cause__):
+                    if path:
+                        await cancel_pending_connect(path)
+                    continue
+                raise
+        if client is None:
+            raise last or RuntimeError("connect-failed")
+        try:
+            await asyncio.wait_for(wake(client), timeout=4)
+        except Exception:
+            pass
+        try:
+            return await asyncio.wait_for(action(client), timeout=action_timeout)
+        except TimeoutError as exc:
+            raise RuntimeError("connect-failed") from exc
+    finally:
+        if client is not None and getattr(client, "is_connected", False):
+            if halt_on_exit:
+                try:
+                    await asyncio.wait_for(halt(client), timeout=3)
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=3)
+            except Exception:
+                pass
+        await release_desk_pairing(registration)
+        if borrowed_agent:
+            restore_user_agent()
+
+
+def resolve_address(state, requested):
+    if requested:
+        if not valid_mac(requested):
+            raise ValueError("bad-address")
+        return requested.upper()
+    if state.get("address"):
+        return state["address"]
+    raise ValueError("no-address")
+
+
+def remember_height(state, meters):
+    state["heightCm"] = meters_to_cm(meters)
+    save_state(state)
+    return state["heightCm"]
+
+
+async def command_status(state, address):
+    async def read(client):
+        return await read_meters(client)
+
+    meters = await run_connected(address, read)
+    remember_height(state, meters)
+    return payload_from(state), 0
+
+
+async def command_move(state, address, target_m, stop_flag):
+    outcome = {"meters": None, "stalled": False}
+
+    async def go(client):
+        meters, stalled = await move_to(client, target_m, stop_flag)
+        outcome["meters"] = meters
+        outcome["stalled"] = stalled
+
+    await run_connected(address, go, halt_on_exit=True, action_timeout=30)
+    if outcome["meters"] is None:
+        return payload_from(state, ok=False, error="failed"), 1
+    remember_height(state, outcome["meters"])
+    if outcome["stalled"]:
+        return payload_from(state, ok=False, error="stalled"), 1
+    return payload_from(state), 0
+
+
+async def command_nudge(state, address, direction, stop_flag):
+    holder = {}
+
+    async def go(client):
+        holder["meters"] = await nudge(client, direction, stop_flag)
+
+    await run_connected(address, go, halt_on_exit=True)
+    remember_height(state, holder["meters"])
+    return payload_from(state), 0
+
+
+async def command_save(state, address, preset):
+    async def read(client):
+        return await read_meters(client)
+
+    meters = await run_connected(address, read)
+    cm = remember_height(state, meters)
+    state[preset + "Cm"] = cm
+    save_state(state)
+    return payload_from(state), 0
+
+
+async def command_scan(state):
+    _client, scanner = import_bleak()
+    if scanner is None:
+        raise RuntimeError("bleak-missing")
+    desks = await scan_desks(scanner)
+    if not desks:
+        return payload_from(state, ok=False, error="not-found"), 1
+    return payload_from(state, desks=desks), 0
+
+
+def fail(state, code):
+    return emit(payload_from(state, ok=False, error=code), 1)
+
+
+def take_address(argv):
+    """Accept --address before or after the subcommand."""
+    address = ""
+    rest = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--address" and index + 1 < len(argv):
+            address = argv[index + 1]
+            index += 2
+            continue
+        if item.startswith("--address="):
+            address = item.split("=", 1)[1]
+            index += 1
+            continue
+        rest.append(item)
+        index += 1
+    return address, rest
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="idasen-ctl")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status")
+    sub.add_parser("cached")
+    sub.add_parser("scan")
+    remember = sub.add_parser("remember")
+    remember.add_argument("--name", default="Desk")
+    save = sub.add_parser("save")
+    save.add_argument("preset", choices=("sit", "stand"))
+    move = sub.add_parser("move")
+    move.add_argument("which", choices=("sit", "stand", "cm"))
+    move.add_argument("cm", nargs="?", default="")
+    nudge = sub.add_parser("nudge")
+    nudge.add_argument("direction", choices=("up", "down"))
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    address, argv = take_address(list(sys.argv[1:] if argv is None else argv))
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return 2
+    args.address = address
+
+    state = load_state()
+    if args.command == "cached":
+        return emit(payload_from(state))
+
+    if args.command == "remember":
+        if not valid_mac(args.address):
+            return fail(state, "bad-address")
+        state["address"] = args.address.upper()
+        state["name"] = sanitize_name(args.name)
+        save_state(state)
+        return emit(payload_from(state))
+
+    if args.command == "move" and args.which == "cm":
+        try:
+            cm_to_meters(int(str(args.cm), 10))
+        except (ValueError, TypeError):
+            return fail(state, "out-of-range")
+
+    lock = DeskLock()
+    if not lock.acquire():
+        return emit(payload_from(state, busy=True, ok=False, error="busy"), 1)
+
+    stop_flag = asyncio.Event()
+    loop = asyncio.new_event_loop()
+    stop_kill = {"timer": None}
+    limits = {"scan": 15, "status": 35, "save": 35, "nudge": 35, "move": 55}
+    killer = arm_kill(limits.get(args.command, 22))
+
+    def request_stop(*_ignored):
+        stop_flag.set()
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+        if stop_kill["timer"] is None:
+            stop_kill["timer"] = arm_kill(1.5)
+
+    try:
+        asyncio.set_event_loop(loop)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, request_stop)
+            except NotImplementedError:
+                signal.signal(sig, request_stop)
+
+        if args.command == "scan":
+            body, code = loop.run_until_complete(command_scan(state))
+            return emit(body, code)
+
+        try:
+            address = resolve_address(state, args.address)
+        except ValueError as exc:
+            return fail(state, str(exc))
+
+        if args.command == "status":
+            body, code = loop.run_until_complete(command_status(state, address))
+        elif args.command == "save":
+            body, code = loop.run_until_complete(command_save(state, address, args.preset))
+        elif args.command == "nudge":
+            body, code = loop.run_until_complete(
+                command_nudge(state, address, args.direction, stop_flag)
+            )
+        elif args.command == "move":
+            if args.which == "cm":
+                target = cm_to_meters(int(str(args.cm), 10))
+            else:
+                preset_cm = state.get(args.which + "Cm")
+                if preset_cm is None:
+                    return fail(state, "no-preset")
+                target = cm_to_meters(preset_cm)
+            body, code = loop.run_until_complete(
+                command_move(state, address, target, stop_flag)
+            )
+        else:
+            return 2
+        return emit(body, code)
+    except RuntimeError as exc:
+        code = str(exc)
+        if code not in ("bleak-missing", "not-found", "connect-failed"):
+            code = "failed"
+        print(code, file=sys.stderr)
+        return fail(load_state(), code)
+    except asyncio.CancelledError:
+        return fail(load_state(), "connect-failed")
+    except Exception as exc:
+        print(type(exc).__name__, file=sys.stderr)
+        return fail(load_state(), "connect-failed")
+    finally:
+        if stop_kill["timer"] is not None:
+            stop_kill["timer"].cancel()
+        killer.cancel()
+        lock.release()
+        loop.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
