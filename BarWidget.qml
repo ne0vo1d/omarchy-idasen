@@ -312,8 +312,12 @@ BarWidget {
           width: (nudge.width - nudge.spacing * 2) / 3
           text: strings.t("stop")
           foreground: root.ink
-          enabled: deskProcess.running
-          onClicked: deskProcess.running = false
+          enabled: root.deskAddress !== "" || deskProcess.running
+          onClicked: {
+            // Stop any in-flight move, including ones voice started.
+            Quickshell.execDetached([root.ctlPath, "stop"])
+            if (deskProcess.running) deskProcess.running = false
+          }
         }
 
         Button {
@@ -352,9 +356,14 @@ BarWidget {
   Process {
     id: deskProcess
     property string outText: ""
+    readonly property int outLimit: 65536
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: deskProcess.outText = text
+      onStreamFinished: {
+        var t = String(text || "")
+        // Refuse oversized ctl output instead of parsing attacker-controlled floods.
+        deskProcess.outText = t.length > deskProcess.outLimit ? "" : t
+      }
     }
     onExited: function(_code) {
       var pending = root.pendingCommand
