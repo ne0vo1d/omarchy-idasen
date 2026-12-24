@@ -13,8 +13,8 @@ import json
 import os
 import re
 import signal
+import stat
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -38,6 +38,12 @@ MIN_CM = 62
 MAX_CM = 127
 ARRIVE_M = 0.007
 MOVE_LIMIT_S = 25.0
+STALL_GRACE_S = 1.0
+STATE_MAX = 65536
+RUNTIME_MAX = 4096
+MOVE_PID_NAME = "move.pid"
+LOCK_NAME = "desk.lock"
+STATE_NAME = "desk.json"
 
 MAC_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 PLUGIN_ID = "io.github.ne0vo1d.idasen"
@@ -88,9 +94,117 @@ def valid_mac(value):
     return isinstance(value, str) and MAC_RE.match(value) is not None
 
 
+def state_root():
+    return os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+
+
 def state_path():
-    root = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(root) / PLUGIN_ID / "desk.json"
+    """Path used only by tests and diagnostics. Live IO goes through state_dfd()."""
+    return Path(state_root()) / PLUGIN_ID / STATE_NAME
+
+
+def dir_ok(fd, private=True):
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
+        return False
+    if private:
+        return not (info.st_mode & 0o077)
+    return not (info.st_mode & 0o002)
+
+
+def state_dfd(create=False):
+    base = os.open(state_root(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not dir_ok(base, private=False):
+            raise RuntimeError("unsafe-state-dir")
+        if create:
+            try:
+                os.mkdir(PLUGIN_ID, 0o700, dir_fd=base)
+            except FileExistsError:
+                pass
+        try:
+            dfd = os.open(PLUGIN_ID, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+        except FileNotFoundError:
+            if create:
+                raise RuntimeError("unsafe-state-dir")
+            return None
+        if not dir_ok(dfd, private=True):
+            os.close(dfd)
+            raise RuntimeError("unsafe-state-dir")
+        return dfd
+    finally:
+        os.close(base)
+
+
+def runtime_dfd(create=False):
+    root = os.environ.get("XDG_RUNTIME_DIR")
+    if not root:
+        return None
+    try:
+        base = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        if not dir_ok(base, private=True):
+            raise RuntimeError("unsafe-runtime-dir")
+        if create:
+            try:
+                os.mkdir(PLUGIN_ID, 0o700, dir_fd=base)
+            except FileExistsError:
+                pass
+        try:
+            dfd = os.open(PLUGIN_ID, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+        except FileNotFoundError:
+            return None
+        if not dir_ok(dfd, private=True):
+            os.close(dfd)
+            raise RuntimeError("unsafe-runtime-dir")
+        return dfd
+    finally:
+        os.close(base)
+
+
+def safe_read(dfd, name, limit=STATE_MAX):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size > limit
+        ):
+            raise RuntimeError("insecure-state-file")
+        data = os.read(fd, limit + 1)
+        if len(data) > limit:
+            raise RuntimeError("oversized-state-file")
+        return data
+    finally:
+        os.close(fd)
+
+
+def safe_write(dfd, name, data):
+    temporary = "." + name + "." + str(os.getpid())
+    old = os.umask(0o077)
+    try:
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dfd,
+        )
+    finally:
+        os.umask(old)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    os.fsync(dfd)
 
 
 def empty_state():
@@ -104,13 +218,12 @@ def empty_state():
     }
 
 
-def load_state():
-    path = state_path()
-    if not path.is_file():
+def parse_state_blob(raw):
+    if raw is None:
         return empty_state()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return empty_state()
     if not isinstance(data, dict):
         return empty_state()
@@ -128,21 +241,36 @@ def load_state():
     return state
 
 
+def load_state():
+    try:
+        dfd = state_dfd(create=False)
+    except RuntimeError:
+        return empty_state()
+    if dfd is None:
+        return empty_state()
+    try:
+        try:
+            return parse_state_blob(safe_read(dfd, STATE_NAME, STATE_MAX))
+        except RuntimeError:
+            return empty_state()
+    finally:
+        os.close(dfd)
+
+
 def save_state(state):
-    path = state_path()
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    blob = {
-        "version": 1,
-        "address": state.get("address") or "",
-        "name": sanitize_name(state.get("name") or "") if state.get("name") else "",
-        "sitCm": state.get("sitCm"),
-        "standCm": state.get("standCm"),
-        "heightCm": state.get("heightCm"),
-    }
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(blob, indent=2) + "\n", encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    dfd = state_dfd(create=True)
+    try:
+        blob = {
+            "version": 1,
+            "address": state.get("address") or "",
+            "name": sanitize_name(state.get("name") or "") if state.get("name") else "",
+            "sitCm": state.get("sitCm"),
+            "standCm": state.get("standCm"),
+            "heightCm": state.get("heightCm"),
+        }
+        safe_write(dfd, STATE_NAME, (json.dumps(blob, indent=2) + "\n").encode("utf-8"))
+    finally:
+        os.close(dfd)
 
 
 def payload_from(state, **extra):
@@ -168,24 +296,139 @@ def emit(body, code=0):
 
 class DeskLock:
     def __init__(self):
-        self._handle = None
+        self._dfd = None
+        self._fd = None
 
     def acquire(self):
-        path = state_path().with_suffix(".lock")
-        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        handle = open(path, "a", encoding="utf-8")
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            handle.close()
+            dfd = state_dfd(create=True)
+        except RuntimeError:
             return False
-        self._handle = handle
+        old = os.umask(0o077)
+        try:
+            fd = os.open(
+                LOCK_NAME,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dfd,
+            )
+        except OSError:
+            os.close(dfd)
+            return False
+        finally:
+            os.umask(old)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                os.close(fd)
+                os.close(dfd)
+                return False
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            os.close(dfd)
+            return False
+        except OSError:
+            os.close(fd)
+            os.close(dfd)
+            return False
+        self._dfd = dfd
+        self._fd = fd
         return True
 
     def release(self):
-        if self._handle is not None:
-            self._handle.close()
-            self._handle = None
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(self._fd)
+            self._fd = None
+        if self._dfd is not None:
+            os.close(self._dfd)
+            self._dfd = None
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or pid < 2:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def cmdline_has(pid, needle):
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return needle.encode() in raw.replace(b"\x00", b" ")
+
+
+def write_move_pid():
+    dfd = runtime_dfd(create=True)
+    if dfd is None:
+        return
+    try:
+        safe_write(dfd, MOVE_PID_NAME, f"{os.getpid()}\n".encode("utf-8"))
+    finally:
+        os.close(dfd)
+
+
+def clear_move_pid():
+    dfd = runtime_dfd(create=False)
+    if dfd is None:
+        return
+    try:
+        raw = safe_read(dfd, MOVE_PID_NAME, RUNTIME_MAX)
+        if raw is None:
+            return
+        try:
+            pid = int(raw.decode("utf-8").strip())
+        except ValueError:
+            pid = None
+        if pid in (None, os.getpid()):
+            try:
+                os.unlink(MOVE_PID_NAME, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+    except RuntimeError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def read_move_pid():
+    dfd = runtime_dfd(create=False)
+    if dfd is None:
+        return None
+    try:
+        raw = safe_read(dfd, MOVE_PID_NAME, RUNTIME_MAX)
+        if raw is None:
+            return None
+        try:
+            pid = int(raw.decode("utf-8").strip())
+        except ValueError:
+            return None
+        return pid if pid_alive(pid) and cmdline_has(pid, "idasen-ctl") else None
+    except RuntimeError:
+        return None
+    finally:
+        os.close(dfd)
+
+
+def stop_running_move():
+    """Signal any in-flight idasen-ctl move or nudge, whatever started it."""
+    pid = read_move_pid()
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    return True
 
 
 def import_bleak():
@@ -266,7 +509,8 @@ async def move_to(client, target_m, stop_flag):
         pass
     target_bytes = encode_target(target_m)
     zeros = 0
-    deadline = time.monotonic() + MOVE_LIMIT_S
+    started = time.monotonic()
+    deadline = started + MOVE_LIMIT_S
     height, _speed = await read_sample(client)
     while time.monotonic() < deadline and not stop_flag.is_set():
         if abs(height - target_m) <= ARRIVE_M:
@@ -274,6 +518,10 @@ async def move_to(client, target_m, stop_flag):
         await client.write_gatt_char(UUID_REFERENCE, target_bytes, response=False)
         await asyncio.sleep(0.1)
         height, speed = await read_sample(client)
+        # Speed is often zero while the motor wakes; wait before stall detection.
+        if time.monotonic() - started < STALL_GRACE_S:
+            zeros = 0
+            continue
         if abs(speed) < 0.0005:
             zeros += 1
             if zeros >= 4 and abs(height - target_m) > ARRIVE_M:
@@ -325,26 +573,8 @@ async def scan_desks(scanner):
     return desks
 
 
-def restore_user_agent():
-    """Give the session agent its default role back.
-
-    Pairing has to borrow that role, because the session agent cannot confirm
-    a desk. It is restarted so it asks to be default again.
-    """
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "try-restart", "bt-agent.service"],
-            check=False,
-            timeout=8,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-
-
 async def bluez_paths(address):
-    """Return the desk path, whether it is bonded, and the adapter path."""
+    """Return the desk path and whether it is bonded."""
     from dbus_fast import BusType, Variant
     from dbus_fast.aio import MessageBus
 
@@ -355,42 +585,16 @@ async def bluez_paths(address):
         objects = await obj.get_interface("org.freedesktop.DBus.ObjectManager").call_get_managed_objects()
     finally:
         bus.disconnect()
-    adapter = "/org/bluez/hci0"
     wanted = "dev_" + address.upper().replace(":", "_")
     found = None
     paired = False
     for path, ifaces in objects.items():
         text = str(path)
-        if "org.bluez.Adapter1" in ifaces:
-            adapter = text
         if text.endswith(wanted) and "org.bluez.Device1" in ifaces:
             found = text
             raw = ifaces["org.bluez.Device1"].get("Paired")
             paired = bool(raw.value if isinstance(raw, Variant) else raw)
-    return found, paired, adapter
-
-
-async def stop_discovery(adapter):
-    from dbus_fast import BusType, Variant
-    from dbus_fast.aio import MessageBus
-
-    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
-    try:
-        intro = await bus.introspect("org.bluez", adapter)
-        proxy = bus.get_proxy_object("org.bluez", adapter, intro)
-        value = await proxy.get_interface("org.freedesktop.DBus.Properties").call_get(
-            "org.bluez.Adapter1", "Discovering"
-        )
-        discovering = value.value if isinstance(value, Variant) else value
-        if not discovering:
-            return
-        try:
-            await proxy.get_interface("org.bluez.Adapter1").call_stop_discovery()
-        except Exception:
-            pass
-    finally:
-        bus.disconnect()
-    await asyncio.sleep(0.2)
+    return found, paired
 
 
 async def cancel_pending_connect(path):
@@ -410,19 +614,29 @@ async def cancel_pending_connect(path):
         bus.disconnect()
 
 
-async def accept_desk_pairing():
-    """Accept the number on the desk display.
+def _reject_other_device(device, allowed_path):
+    from dbus_fast.errors import DBusError
+
+    if allowed_path and str(device) == str(allowed_path):
+        return
+    raise DBusError("org.bluez.Error.Rejected", "Not the configured IDÅSEN desk")
+
+
+async def accept_desk_pairing(allowed_path):
+    """Accept the number on the desk display for this desk only.
 
     The controller asks the computer to confirm a passkey. The session agent
     cannot say yes, so BlueZ drops the link and the pairing light stays on.
+    Requests for any other device are rejected.
     """
     from dbus_fast import BusType
     from dbus_fast.aio import MessageBus
     from dbus_fast.service import ServiceInterface, method
 
     class DeskAgent(ServiceInterface):
-        def __init__(self):
+        def __init__(self, desk_path):
             super().__init__("org.bluez.Agent1")
+            self._desk_path = desk_path
 
         @method()
         def Release(self):
@@ -434,37 +648,44 @@ async def accept_desk_pairing():
 
         @method()
         def RequestPinCode(self, device: "o") -> "s":
+            _reject_other_device(device, self._desk_path)
             return "0000"
 
         @method()
         def DisplayPinCode(self, device: "o", pincode: "s"):
+            _reject_other_device(device, self._desk_path)
             return None
 
         @method()
         def RequestPasskey(self, device: "o") -> "u":
+            _reject_other_device(device, self._desk_path)
             return 0
 
         @method()
         def DisplayPasskey(self, device: "o", passkey: "u", entered: "q"):
+            _reject_other_device(device, self._desk_path)
             return None
 
         @method()
         def RequestConfirmation(self, device: "o", passkey: "u"):
+            _reject_other_device(device, self._desk_path)
             print("passkey-confirmed", passkey, file=sys.stderr)
             return None
 
         @method()
         def RequestAuthorization(self, device: "o"):
+            _reject_other_device(device, self._desk_path)
             print("pairing-accepted", file=sys.stderr)
             return None
 
         @method()
         def AuthorizeService(self, device: "o", uuid: "s"):
+            _reject_other_device(device, self._desk_path)
             return None
 
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
     path = "/io/github/ne0vo1d/idasen"
-    bus.export(path, DeskAgent())
+    bus.export(path, DeskAgent(allowed_path))
     introspection = await bus.introspect("org.bluez", "/org/bluez")
     proxy = bus.get_proxy_object("org.bluez", "/org/bluez", introspection)
     manager = proxy.get_interface("org.bluez.AgentManager1")
@@ -525,7 +746,8 @@ async def find_advertising(address):
                         break
         except TimeoutError:
             pass
-    # Discovery has to be fully stopped, and the advertisement has to stay fresh.
+    # BleakScanner already stopped its own discovery. Do not stop scans other
+    # apps may still be running. A short pause keeps the advertisement fresh.
     await asyncio.sleep(0.15)
     return device, best
 
@@ -588,10 +810,8 @@ async def run_connected(address, action, halt_on_exit=False, action_timeout=8.0)
     wanted = address.upper()
     client = None
     registration = None
-    borrowed_agent = False
     try:
-        path, paired, adapter = await bluez_paths(wanted)
-        await stop_discovery(adapter)
+        path, paired = await bluez_paths(wanted)
         last = None
         for attempt in (1, 2):
             found, rssi = await find_advertising(wanted)
@@ -606,12 +826,12 @@ async def run_connected(address, action, halt_on_exit=False, action_timeout=8.0)
                 device = BLEDevice(wanted, "Desk", {"path": path})
             else:
                 raise RuntimeError("not-found")
-            if not paired and not borrowed_agent:
-                # Become the agent that can say yes before the connection starts.
-                # Restarting the session agent here drops that answer.
+            if not paired and registration is None and path:
+                # Become the default agent only long enough to confirm this desk.
+                # Requests for any other device are rejected. The session agent
+                # is not restarted afterward.
                 try:
-                    registration = await accept_desk_pairing()
-                    borrowed_agent = True
+                    registration = await accept_desk_pairing(path)
                 except Exception as exc:
                     print(f"agent: {type(exc).__name__}: {exc}", file=sys.stderr)
             try:
@@ -648,8 +868,6 @@ async def run_connected(address, action, halt_on_exit=False, action_timeout=8.0)
             except Exception:
                 pass
         await release_desk_pairing(registration)
-        if borrowed_agent:
-            restore_user_agent()
 
 
 def resolve_address(state, requested):
@@ -685,7 +903,8 @@ async def command_move(state, address, target_m, stop_flag):
         outcome["meters"] = meters
         outcome["stalled"] = stalled
 
-    await run_connected(address, go, halt_on_exit=True, action_timeout=30)
+    # Connect can take ~20 s; the move itself is capped at MOVE_LIMIT_S.
+    await run_connected(address, go, halt_on_exit=True, action_timeout=45)
     if outcome["meters"] is None:
         return payload_from(state, ok=False, error="failed"), 1
     remember_height(state, outcome["meters"])
@@ -756,6 +975,7 @@ def build_parser():
     sub.add_parser("status")
     sub.add_parser("cached")
     sub.add_parser("scan")
+    sub.add_parser("stop")
     remember = sub.add_parser("remember")
     remember.add_argument("--name", default="Desk")
     save = sub.add_parser("save")
@@ -781,13 +1001,9 @@ def main(argv=None):
     if args.command == "cached":
         return emit(payload_from(state))
 
-    if args.command == "remember":
-        if not valid_mac(args.address):
-            return fail(state, "bad-address")
-        state["address"] = args.address.upper()
-        state["name"] = sanitize_name(args.name)
-        save_state(state)
-        return emit(payload_from(state))
+    if args.command == "stop":
+        stopped = stop_running_move()
+        return emit(payload_from(state, ok=True, busy=False, error="" if stopped else "idle"))
 
     if args.command == "move" and args.which == "cm":
         try:
@@ -799,11 +1015,25 @@ def main(argv=None):
     if not lock.acquire():
         return emit(payload_from(state, busy=True, ok=False, error="busy"), 1)
 
+    if args.command == "remember":
+        try:
+            if not valid_mac(args.address):
+                return fail(state, "bad-address")
+            state["address"] = args.address.upper()
+            state["name"] = sanitize_name(args.name)
+            save_state(state)
+            return emit(payload_from(state))
+        finally:
+            lock.release()
+
     stop_flag = asyncio.Event()
     loop = asyncio.new_event_loop()
     stop_kill = {"timer": None}
     limits = {"scan": 15, "status": 35, "save": 35, "nudge": 35, "move": 55}
     killer = arm_kill(limits.get(args.command, 22))
+    tracks_move = args.command in ("move", "nudge")
+    if tracks_move:
+        write_move_pid()
 
     def request_stop(*_ignored):
         stop_flag.set()
@@ -863,6 +1093,8 @@ def main(argv=None):
         print(type(exc).__name__, file=sys.stderr)
         return fail(load_state(), "connect-failed")
     finally:
+        if tracks_move:
+            clear_move_pid()
         if stop_kill["timer"] is not None:
             stop_kill["timer"].cancel()
         killer.cancel()

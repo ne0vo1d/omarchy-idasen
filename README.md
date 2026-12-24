@@ -25,9 +25,9 @@ sudo pacman -S --needed python-bleak
 ## Use
 
 1. Hold the Bluetooth button on the front of the switch until its light blinks.
-2. Click the desk mark on the bar and choose Scan. The first desk that answers is remembered.
+2. Click the desk mark on the bar and choose Scan. When only one desk answers, it is remembered automatically. If several answer, choose one from the list.
 3. Move the desk with its own switch to the height you sit at, and click **Set sit**. Move it to the height you stand at, and click **Set stand**.
-4. **Sit** and **Stand** then move to those heights. **Up** and **Down** nudge it. **Stop** lets go.
+4. **Sit** and **Stand** then move to those heights. **Up** and **Down** nudge it. **Stop** lets go of any move, including one started by voice.
 
 Until a height is saved, that button reads **Set sit** or **Set stand** and records the current height. It does not move the desk. Right-click either button to save the current height again.
 
@@ -40,6 +40,13 @@ omarchy bar set io.github.ne0vo1d.idasen sitReminderMinutes 0
 ```
 
 Saved heights and the desk address live in `${XDG_STATE_HOME:-~/.local/state}/io.github.ne0vo1d.idasen/desk.json`, mode `0600`.
+
+## Capability notes
+
+- Bluetooth stays on the local BlueZ stack. The plugin talks only to the remembered desk MAC; it does not use the network or an account.
+- On first pair of an unpaired desk, the plugin briefly registers as the BlueZ default agent and accepts passkey confirmation for that desk path only. Requests for any other device are rejected. The plugin does not restart `bt-agent.service`. If the session agent does not reclaim the default role afterward, `systemctl --user try-restart bt-agent.service` restores it.
+- Desk discovery uses a short Bleak scan of the configured adapter and stops only that scan. Discovery started by other apps is left alone; if another scan is already running, pairing may fail until it ends.
+- `Stop` (bar or voice) signals the running `idasen-ctl` move or nudge via a runtime PID file under `$XDG_RUNTIME_DIR`, so either path can halt a move started by the other.
 
 ## Voice
 
@@ -92,6 +99,7 @@ idasen-ctl move sit
 idasen-ctl move stand
 idasen-ctl nudge up
 idasen-ctl nudge down
+idasen-ctl stop
 ```
 
 `--address MAC` is accepted before or after the subcommand. `cached` prints the last saved state and does not use Bluetooth.

@@ -1,6 +1,9 @@
+import os
 import runpy
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 VOICE = runpy.run_path(str(Path(__file__).parents[1] / "bin" / "idasen-voice"))
 interpret = VOICE["interpret"]
@@ -9,6 +12,11 @@ result_message = VOICE["result_message"]
 transcribe_argv = VOICE["transcribe_argv"]
 command_for = VOICE["command_for"]
 pasted_desk_command = VOICE["pasted_desk_command"]
+own_command_wav = VOICE["own_command_wav"]
+MOVE_TIMEOUT_S = VOICE["MOVE_TIMEOUT_S"]
+RECORD_MAX_S = VOICE["RECORD_MAX_S"]
+erase_pasted = VOICE["erase_pasted"]
+halt_move = VOICE["halt_move"]
 
 
 class InterpretTest(unittest.TestCase):
@@ -95,6 +103,71 @@ class SafetyTest(unittest.TestCase):
             "Save that height from the desk card first.",
         )
         self.assertEqual(result_message("stop", None), "The desk did not respond.")
+
+    def test_move_timeout_covers_slow_connect(self):
+        self.assertGreaterEqual(MOVE_TIMEOUT_S, 60)
+
+    def test_recording_has_a_maximum_length(self):
+        self.assertGreater(RECORD_MAX_S, 0)
+        self.assertLessEqual(RECORD_MAX_S, 30)
+
+    def test_only_plugin_command_wav_is_owned(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            os.chmod(runtime, 0o700)
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}):
+                own = Path(runtime) / "io.github.ne0vo1d.idasen" / "command.wav"
+                own.parent.mkdir(mode=0o700)
+                own.write_bytes(b"RIFF")
+                other = Path(runtime) / "other.wav"
+                other.write_bytes(b"RIFF")
+                self.assertTrue(own_command_wav(str(own)))
+                self.assertFalse(own_command_wav(str(other)))
+                self.assertFalse(own_command_wav("/tmp/command.wav"))
+
+    def test_erase_skips_when_focus_changed(self):
+        calls = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            return None
+
+        globals_map = erase_pasted.__globals__
+        original_focus = globals_map["focused_window"]
+        sequence = iter(["0x1", "0x2"])
+        globals_map["focused_window"] = lambda: next(sequence)
+        try:
+            with patch.object(globals_map["shutil"], "which", return_value="/usr/bin/wtype"):
+                with patch.object(globals_map["subprocess"], "run", side_effect=fake_run):
+                    erase_pasted("stand")
+        finally:
+            globals_map["focused_window"] = original_focus
+        self.assertEqual(calls, [])
+
+    def test_halt_uses_ctl_stop(self):
+        seen = []
+
+        class Result:
+            stdout = '{"ok":true,"error":""}\n'
+
+        def fake_run(argv, **_kwargs):
+            seen.append(argv)
+            return Result()
+
+        globals_map = halt_move.__globals__
+        original_ctl = globals_map["ctl_path"]
+        original_notify = globals_map["notify"]
+        fake = Path("/tmp/idasen-ctl-fake")
+        globals_map["ctl_path"] = lambda: fake
+        globals_map["notify"] = lambda *_a, **_k: None
+        try:
+            with patch.object(Path, "is_file", return_value=True):
+                with patch.object(globals_map["subprocess"], "run", side_effect=fake_run):
+                    code = halt_move()
+        finally:
+            globals_map["ctl_path"] = original_ctl
+            globals_map["notify"] = original_notify
+        self.assertEqual(code, 0)
+        self.assertEqual(seen[0][-1], "stop")
 
 
 if __name__ == "__main__":
