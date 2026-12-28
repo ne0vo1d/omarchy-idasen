@@ -16,12 +16,18 @@ import json
 import os
 import signal
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 PLUGIN_ID = "io.github.ne0vo1d.idasen"
+RUNTIME_MAX = 65536
+RECORD_MAX_S = 12
+MOVE_TIMEOUT_S = 60
+COMMAND_WAV = "command.wav"
 DICTATING = {
     "recording",
     "warming",
@@ -76,19 +82,100 @@ STARTING = {
 }
 
 
-def runtime_dir():
+def dir_ok(fd, private=True):
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
+        return False
+    if private:
+        return not (info.st_mode & 0o077)
+    return not (info.st_mode & 0o002)
+
+
+def runtime_dfd(create=False):
     root = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    path = Path(root) / PLUGIN_ID
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
-    return path
+    try:
+        base = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise RuntimeError("unsafe-runtime-dir")
+    try:
+        if not dir_ok(base, private=True):
+            raise RuntimeError("unsafe-runtime-dir")
+        if create:
+            try:
+                os.mkdir(PLUGIN_ID, 0o700, dir_fd=base)
+            except FileExistsError:
+                pass
+        try:
+            dfd = os.open(PLUGIN_ID, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+        except FileNotFoundError:
+            return None
+        if not dir_ok(dfd, private=True):
+            os.close(dfd)
+            raise RuntimeError("unsafe-runtime-dir")
+        return dfd
+    finally:
+        os.close(base)
+
+
+def safe_read(dfd, name, limit=RUNTIME_MAX):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size > limit
+        ):
+            raise RuntimeError("insecure-runtime-file")
+        data = os.read(fd, limit + 1)
+        if len(data) > limit:
+            raise RuntimeError("oversized-runtime-file")
+        return data
+    finally:
+        os.close(fd)
+
+
+def safe_write(dfd, name, data):
+    temporary = "." + name + "." + str(os.getpid())
+    old = os.umask(0o077)
+    try:
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=dfd,
+        )
+    finally:
+        os.umask(old)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(temporary, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    os.fsync(dfd)
+
+
+def runtime_dir():
+    dfd = runtime_dfd(create=True)
+    if dfd is None:
+        raise RuntimeError("unsafe-runtime-dir")
+    try:
+        return Path(f"/proc/self/fd/{dfd}").resolve()
+    finally:
+        os.close(dfd)
 
 
 def session_path():
     return runtime_dir() / "voice.json"
 
 
-def move_path():
-    return runtime_dir() / "move.json"
+def command_wav_path():
+    return runtime_dir() / COMMAND_WAV
 
 
 def ctl_path():
@@ -167,20 +254,74 @@ def cue(name):
     )
 
 
-def read_json(path):
+def read_json(name):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        dfd = runtime_dfd(create=False)
+    except RuntimeError:
+        return None
+    if dfd is None:
+        return None
+    try:
+        try:
+            raw = safe_read(dfd, name, RUNTIME_MAX)
+        except RuntimeError:
+            return None
+    finally:
+        os.close(dfd)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def write_json(path, payload):
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+def write_json(name, payload):
+    dfd = runtime_dfd(create=True)
+    if dfd is None:
+        raise RuntimeError("unsafe-runtime-dir")
+    try:
+        safe_write(dfd, name, (json.dumps(payload) + "\n").encode("utf-8"))
+    finally:
+        os.close(dfd)
+
+
+def unlink_runtime(name):
+    try:
+        dfd = runtime_dfd(create=False)
+    except RuntimeError:
+        return
+    if dfd is None:
+        return
+    try:
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(dfd)
+
+
+def own_command_wav(path):
+    """Only the plugin's own command.wav under its runtime directory."""
+    if not path:
+        return False
+    try:
+        wanted = command_wav_path().resolve()
+        candidate = Path(path).resolve()
+    except OSError:
+        return False
+    return candidate == wanted
+
+
+def unlink_own_wav(path):
+    if not own_command_wav(path):
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def pid_alive(pid):
@@ -259,13 +400,39 @@ def pasted_desk_command(payload):
     return action, inserted
 
 
+def focused_window():
+    if not shutil.which("hyprctl"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "-j", "activewindow"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    address = data.get("address")
+    return address if isinstance(address, str) and address else None
+
+
 def erase_pasted(text):
-    """Remove the words Superwhisper just typed."""
+    """Remove the words Superwhisper just typed, if focus has not moved."""
     if not text or not shutil.which("wtype"):
         return
+    before = focused_window()
     keys = []
     for _ in text:
         keys.extend(["-k", "BackSpace"])
+    if before is not None and focused_window() != before:
+        return
     subprocess.run(
         ["wtype", *keys],
         check=False,
@@ -348,17 +515,6 @@ def result_message(action, body):
     return ERRORS.get(body.get("error") or "", "The desk did not respond.")
 
 
-def remember_move(pid, action):
-    write_json(move_path(), {"pid": pid, "action": action})
-
-
-def clear_move(pid):
-    path = move_path()
-    current = read_json(path)
-    if not current or current.get("pid") in (None, pid):
-        path.unlink(missing_ok=True)
-
-
 def run_action(action):
     if action == "stop":
         return halt_move()
@@ -380,14 +536,15 @@ def run_action(action):
     except OSError:
         notify("The desk did not respond.")
         return 0
-    remember_move(proc.pid, action)
     try:
-        stdout, _err = proc.communicate(timeout=30)
+        stdout, _err = proc.communicate(timeout=MOVE_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         proc.send_signal(signal.SIGTERM)
-        stdout, _err = proc.communicate(timeout=5)
-    finally:
-        clear_move(proc.pid)
+        try:
+            stdout, _err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, _err = proc.communicate(timeout=2)
     try:
         body = json.loads(stdout.decode("utf-8", "replace"))
     except ValueError:
@@ -397,14 +554,45 @@ def run_action(action):
 
 
 def halt_move():
-    current = read_json(move_path())
-    pid = current.get("pid") if current else None
-    if pid_alive(pid) and cmdline_has(pid, "idasen-ctl"):
-        os.kill(pid, signal.SIGTERM)
+    """Stop any running move, whether voice or the bar started it."""
+    ctl = ctl_path()
+    if not ctl.is_file():
+        notify("Desk control is not installed.")
+        return 0
+    try:
+        proc = subprocess.run(
+            [str(ctl), "stop"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        notify("The desk is not moving.")
+        return 0
+    try:
+        body = json.loads(proc.stdout)
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and body.get("ok") and body.get("error") != "idle":
         notify("Stopping")
         return 0
     notify("The desk is not moving.")
     return 0
+
+
+def arm_record_limit(pid, seconds=RECORD_MAX_S):
+    def stop():
+        if pid_alive(pid) and cmdline_has(pid, "pw-record"):
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
+
+    timer = threading.Timer(seconds, stop)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 def start_listening():
@@ -414,24 +602,43 @@ def start_listening():
     if not shutil.which("superwhisper"):
         notify("Superwhisper is not installed.")
         return 0
-    path = session_path()
-    existing = read_json(path)
+    existing = read_json("voice.json")
     if existing and existing.get("phase") == "recording" and pid_alive(existing.get("pid")):
         if cmdline_has(existing.get("pid"), "pw-record"):
             return 0
-    wav = runtime_dir() / "command.wav"
-    wav.unlink(missing_ok=True)
-    write_json(path, {"phase": "arming", "pid": None, "wav": str(wav), "at": time.time()})
+    wav = command_wav_path()
+    unlink_own_wav(str(wav))
+    write_json("voice.json", {"phase": "arming", "pid": None, "wav": str(wav), "at": time.time()})
     status = superwhisper_status()
-    if not path.is_file():
+    try:
+        dfd = runtime_dfd(create=False)
+    except RuntimeError:
+        return 0
+    try:
+        present = safe_read(dfd, "voice.json", RUNTIME_MAX) is not None
+    except RuntimeError:
+        present = False
+    finally:
+        os.close(dfd)
+    if not present:
         return 0
     if status and (status.get("phase") or "") in DICTATING:
-        path.unlink(missing_ok=True)
+        unlink_runtime("voice.json")
         notify("Finish dictation first, then hold the desk key.")
         return 0
     err_path = runtime_dir() / "pw-record.err"
-    err_handle = err_path.open("w", encoding="utf-8")
+    old = os.umask(0o077)
     try:
+        err_handle = open(err_path, "w", encoding="utf-8")
+    finally:
+        os.umask(old)
+    try:
+        info = os.fstat(err_handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            err_handle.close()
+            unlink_runtime("voice.json")
+            notify("The microphone did not open.")
+            return 0
         proc = subprocess.Popen(
             [
                 "pw-record",
@@ -451,18 +658,25 @@ def start_listening():
         )
     except OSError:
         err_handle.close()
-        path.unlink(missing_ok=True)
+        unlink_runtime("voice.json")
         notify("The microphone did not open.")
         return 0
-    write_json(path, {"phase": "recording", "pid": proc.pid, "wav": str(wav), "at": time.time()})
+    write_json("voice.json", {"phase": "recording", "pid": proc.pid, "wav": str(wav), "at": time.time()})
+    arm_record_limit(proc.pid)
     time.sleep(0.25)
     err_handle.close()
-    if not path.is_file():
+    try:
+        dfd = runtime_dfd(create=False)
+        present = safe_read(dfd, "voice.json", RUNTIME_MAX) is not None
+        os.close(dfd)
+    except (RuntimeError, FileNotFoundError, TypeError):
+        present = False
+    if not present:
         if pid_alive(proc.pid):
             os.kill(proc.pid, signal.SIGTERM)
         return 0
     if proc.poll() is not None:
-        path.unlink(missing_ok=True)
+        unlink_runtime("voice.json")
         notify("The microphone did not open.")
         return 0
     cue("Start.wav")
@@ -483,28 +697,27 @@ def stop_recorder(pid):
 
 
 def stop_listening():
-    path = session_path()
     deadline = time.monotonic() + 2
-    data = read_json(path) if path.is_file() else None
+    data = read_json("voice.json")
     while data is None and time.monotonic() < deadline:
         time.sleep(0.05)
-        data = read_json(path) if path.is_file() else None
+        data = read_json("voice.json")
     if not data:
         return 0
     waited = time.monotonic()
     while data.get("phase") == "arming" and not data.get("pid") and time.monotonic() - waited < 2:
         time.sleep(0.05)
-        data = read_json(path) or data
-        if not path.is_file():
+        data = read_json("voice.json") or data
+        if data is None:
             return 0
-    path.unlink(missing_ok=True)
+    unlink_runtime("voice.json")
     if not data.get("pid"):
         return 0
     wav = Path(data.get("wav") or "")
     stop_recorder(data.get("pid"))
     cue("Stop.wav")
-    if not wav.is_file() or wav.stat().st_size < 2000:
-        wav.unlink(missing_ok=True)
+    if not own_command_wav(str(wav)) or not wav.is_file() or wav.stat().st_size < 2000:
+        unlink_own_wav(str(wav))
         notify("Hold the key a little longer, then say stand or sit.")
         return 0
     try:
@@ -516,7 +729,7 @@ def stop_listening():
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        wav.unlink(missing_ok=True)
+        unlink_own_wav(str(wav))
         notify("Voice did not transcribe.")
         return 0
     try:
@@ -525,11 +738,11 @@ def stop_listening():
         started = {}
     session_id = started.get("session_id") if isinstance(started, dict) else None
     if not isinstance(session_id, int):
-        wav.unlink(missing_ok=True)
+        unlink_own_wav(str(wav))
         notify("Voice did not transcribe.")
         return 0
     heard = wait_transcript(session_id)
-    wav.unlink(missing_ok=True)
+    unlink_own_wav(str(wav))
     if not heard:
         notify("Voice did not transcribe.")
         return 0
